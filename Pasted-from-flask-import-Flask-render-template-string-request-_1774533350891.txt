@@ -1,0 +1,275 @@
+from flask import Flask, render_template_string, request, redirect, url_for, session
+from flask_sqlalchemy import SQLAlchemy
+from sqlalchemy import inspect, text
+import os
+from datetime import datetime, timedelta
+
+app = Flask(__name__)
+
+# --- پاراستنی داتا و Session ---
+app.config['SECRET_KEY'] = 'viva_dental_secure_v2026'
+app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(days=7)
+
+# بەکارهێنانی هەمان داتابەیسە کۆنەکە بۆ ئەوەی داتاکان نەفەوتێن
+base_dir = os.path.abspath(os.path.dirname(__file__))
+app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///' + os.path.join(base_dir, 'viva_v18.db')
+app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+db = SQLAlchemy(app)
+
+# --- Models ---
+class Doctor(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(100), unique=True, nullable=False)
+    password = db.Column(db.String(50), nullable=False)
+    initial_debt = db.Column(db.Integer, default=0)  # خانەی نوێ بۆ قەرزی کۆن
+    cases = db.relationship('DentalCase', backref='doctor', lazy=True)
+    payments = db.relationship('Payment', backref='doctor', lazy=True)
+
+class DentalCase(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    doctor_id = db.Column(db.Integer, db.ForeignKey('doctor.id'), nullable=False)
+    patient_name = db.Column(db.String(100))
+    work_type = db.Column(db.String(100))
+    tooth_count = db.Column(db.Integer, default=1)
+    unit_price = db.Column(db.Integer, default=0)
+    total_price = db.Column(db.Integer, default=0)
+    date_added = db.Column(db.DateTime, default=datetime.utcnow)
+
+class Payment(db.Model):  # تەیبڵێکی نوێ بۆ واصلکردنی پارە
+    id = db.Column(db.Integer, primary_key=True)
+    doctor_id = db.Column(db.Integer, db.ForeignKey('doctor.id'), nullable=False)
+    amount = db.Column(db.Integer, default=0)
+    date_paid = db.Column(db.DateTime, default=datetime.utcnow)
+
+class Announcement(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    content = db.Column(db.Text, default="بەخێربێن بۆ Viva Dental Lab")
+
+# --- فەنکشن بۆ نوێکردنەوەی داتابەیس بەبێ سڕینەوەی داتا ---
+def upgrade_database():
+    with app.app_context():
+        inspector = inspect(db.engine)
+        # دروستکردنی تەیبڵە نوێیەکان ئەگەر نەبن
+        db.create_all()
+        
+        # زیادکردنی خانەی initial_debt بۆ ناو تەیبڵی Doctor ئەگەر پێشتر نەبووبێت
+        columns = [c['name'] for c in inspector.get_columns('doctor')]
+        if 'initial_debt' not in columns:
+            with db.engine.connect() as conn:
+                conn.execute(text('ALTER TABLE doctor ADD COLUMN initial_debt INTEGER DEFAULT 0'))
+                conn.commit()
+        
+        if not Announcement.query.first():
+            db.session.add(Announcement(content="بەخێربێن بۆ Viva Dental Lab - باشترین کوالێتی ددان"))
+            db.session.commit()
+
+upgrade_database()
+
+# --- HTML Template ---
+HTML_TEMPLATE = """
+<!DOCTYPE html>
+<html lang="ku" dir="rtl">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Viva Dental Lab</title>
+    <link href="https://fonts.googleapis.com/css2?family=Vazirmatn:wght@400;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css">
+    <style>
+        :root { --main-blue: #1a73e8; --dark: #121212; --gold: #ffd700; --red: #d32f2f; --gray: #f8f9fa; }
+        body { font-family: 'Vazirmatn', sans-serif; background: var(--gray); margin: 0; padding: 0; color: #333; }
+        .container { max-width: 900px; margin: 20px auto; padding: 15px; padding-bottom: 50px; }
+        .card { background: white; border-radius: 15px; padding: 20px; box-shadow: 0 2px 10px rgba(0,0,0,0.05); margin-bottom: 20px; border: 1px solid #eee; }
+        .btn { background: var(--main-blue); color: white; border: none; padding: 12px 18px; border-radius: 10px; cursor: pointer; font-weight: bold; font-family: 'Vazirmatn'; transition: 0.3s; }
+        .btn:hover { opacity: 0.8; transform: translateY(-1px); }
+        .summary-box { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 15px; margin-bottom: 20px; }
+        .s-card { padding: 15px; border-radius: 12px; text-align: center; color: white; box-shadow: 0 4px 6px rgba(0,0,0,0.1); }
+        input, select { padding: 12px; border: 1px solid #ddd; border-radius: 10px; margin: 8px 0; width: 100%; box-sizing: border-box; font-family: 'Vazirmatn'; }
+        table { width: 100%; border-collapse: collapse; margin-top: 15px; font-size: 14px; }
+        th, td { padding: 12px; border-bottom: 1px solid #eee; text-align: center; }
+        th { background: #f1f1f1; color: #555; }
+        .badge-red { background: #ffebee; color: var(--red); padding: 4px 8px; border-radius: 6px; font-weight: bold; }
+        @media print { .no-print { display: none !important; } .card { box-shadow: none; border: 1px solid #000; } }
+    </style>
+</head>
+<body>
+    <div class="container">
+        {% if not session.get('user_id') %}
+            <div class="card" style="text-align:center; max-width: 400px; margin: 100px auto;">
+                <h2 style="color:var(--main-blue);">Viva Dental Lab</h2>
+                <form action="/login" method="POST">
+                    <input type="text" name="username" placeholder="ناوی بەکارهێنەر" required>
+                    <input type="password" name="password" placeholder="وشەی نهێنی" required>
+                    <button type="submit" class="btn" style="width:100%;">چوونەژوورەوە</button>
+                </form>
+            </div>
+        {% else %}
+            <div class="no-print" style="display:flex; justify-content:space-between; margin-bottom:20px; align-items:center;">
+                <span>👤 بەخێربێیت: <b>{{ session.get('user_name') }}</b></span>
+                <a href="/logout" style="color:var(--red); text-decoration:none; font-weight:bold;"><i class="fas fa-sign-out-alt"></i> دەرچوون</a>
+            </div>
+
+            {% if session.get('role') == 'admin' %}
+                <div class="summary-box no-print">
+                    <div class="s-card" style="background: #28a745;">کۆی داهات<br><b>{{ "{:,}".format(stats.total_revenue) }}</b></div>
+                    <div class="s-card" style="background: #007bff;">کۆی واصل<br><b>{{ "{:,}".format(stats.total_paid) }}</b></div>
+                    <div class="s-card" style="background: #dc3545;">کۆی قەرز<br><b>{{ "{:,}".format(stats.total_revenue - stats.total_paid) }}</b></div>
+                </div>
+
+                <div class="card no-print">
+                    <h4><i class="fas fa-edit"></i> تۆمارکردنی کار یان دارایی</h4>
+                    <form action="/process_action" method="POST">
+                        <select name="doctor_id" required>
+                            <option value="">دکتۆر هەڵبژێرە...</option>
+                            {% for d in doctors %}<option value="{{ d.id }}">{{ d.name }}</option>{% endfor %}
+                        </select>
+                        <select name="action_type" onchange="toggleInputs(this.value)">
+                            <option value="case">تۆمارکردنی کارێکی نوێ</option>
+                            <option value="payment">تۆمارکردنی واصل (پارە وەرگرتن)</option>
+                            <option value="debt">دیاریکردنی قەرزی پێشوو (بۆ جارێک)</option>
+                        </select>
+                        <div id="case_inputs">
+                            <input type="text" name="patient" placeholder="ناوی نەخۆش">
+                            <input type="text" name="work" placeholder="جۆری کار">
+                            <div style="display:flex; gap:10px;">
+                                <input type="number" name="count" placeholder="ژمارەی ددان">
+                                <input type="number" name="price" placeholder="نرخی تاک">
+                            </div>
+                        </div>
+                        <div id="payment_inputs" style="display:none;">
+                            <input type="number" name="amount" placeholder="بڕی پارە بە دینار">
+                        </div>
+                        <button type="submit" class="btn" style="width:100%; margin-top:10px;">پاشەکەوتکردن</button>
+                    </form>
+                </div>
+            {% endif %}
+
+            <div class="card">
+                <div style="text-align:center; border-bottom: 2px solid #eee; padding-bottom: 10px; margin-bottom: 15px;">
+                    <h2 style="margin:0; color:var(--main-blue);">Viva Dental Lab</h2>
+                    <p style="margin:5px 0;">ڕاپۆرتی کارەکانی دکتۆر: <b>{{ report.doc_name }}</b></p>
+                </div>
+                
+                <table>
+                    <thead>
+                        <tr>
+                            {% if session.get('role') == 'admin' %}<th>بەروار</th>{% endif %}
+                            <th>نەخۆش</th><th>جۆری کار</th><th>دانە</th><th>کۆی نرخ</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for c in cases %}
+                        <tr>
+                            {% if session.get('role') == 'admin' %}<td>{{ c.date_added.strftime('%Y-%m-%d') }}</td>{% endif %}
+                            <td>{{ c.patient_name }}</td><td>{{ c.work_type }}</td>
+                            <td>{{ c.tooth_count }}</td><td>{{ "{:,}".format(c.total_price) }}</td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+
+                <div style="margin-top:20px; background: #fcfcfc; padding: 15px; border-radius: 10px; border: 1px solid #eee;">
+                    <div style="display:flex; justify-content:space-between; margin-bottom: 8px;">
+                        <span>کۆی نرخی کارەکان:</span><b>{{ "{:,}".format(report.total_work) }} دینار</b>
+                    </div>
+                    <div style="display:flex; justify-content:space-between; margin-bottom: 8px;">
+                        <span>قەرزی پێشوو (کۆن):</span><b>{{ "{:,}".format(report.old_debt) }} دینار</b>
+                    </div>
+                    <div style="display:flex; justify-content:space-between; margin-bottom: 8px; color: green;">
+                        <span>کۆی واصلکراو:</span><b>{{ "{:,}".format(report.total_paid) }} دینار</b>
+                    </div>
+                    <div style="display:flex; justify-content:space-between; margin-top: 10px; padding-top: 10px; border-top: 2px dashed #ccc;">
+                        <span style="font-size: 18px; font-weight: bold;">ماوەی قەرز (Balance):</span>
+                        <span class="badge-red" style="font-size: 18px;">{{ "{:,}".format(report.balance) }} دینار</span>
+                    </div>
+                </div>
+                
+                <div class="no-print" style="margin-top:20px; display:flex; gap:10px;">
+                    <button class="btn" style="background:#444; flex:1;" onclick="window.print()"><i class="fas fa-print"></i> چاپکردن</button>
+                </div>
+            </div>
+        {% endif %}
+    </div>
+
+    <script>
+        function toggleInputs(val) {
+            document.getElementById('case_inputs').style.display = val == 'case' ? 'block' : 'none';
+            document.getElementById('payment_inputs').style.display = (val == 'payment' || val == 'debt') ? 'block' : 'none';
+        }
+    </script>
+</body>
+</html>
+"""
+
+# --- Routes ---
+@app.route('/')
+def index():
+    if not session.get('user_id'): return render_template_string(HTML_TEMPLATE)
+    
+    doctors = Doctor.query.all()
+    
+    if session.get('role') == 'admin':
+        cases = DentalCase.query.order_by(DentalCase.date_added.desc()).all()
+        # داهاتی گشتی = هەموو کەیسەکان + قەرزی سەرەتایی هەموو دکتۆرەکان
+        total_rev = sum(c.total_price for c in DentalCase.query.all()) + sum(d.initial_debt for d in doctors)
+        total_paid = sum(p.amount for p in Payment.query.all())
+        stats = {'total_revenue': total_rev, 'total_paid': total_paid}
+        report = {'doc_name': "هەمووان", 'total_work': total_rev, 'old_debt': 0, 'total_paid': total_paid, 'balance': total_rev - total_paid}
+    else:
+        doc = Doctor.query.get(session.get('user_id'))
+        cases = DentalCase.query.filter_by(doctor_id=doc.id).order_by(DentalCase.date_added.desc()).all()
+        work_sum = sum(c.total_price for c in cases)
+        paid_sum = sum(p.amount for p in Payment.query.filter_by(doctor_id=doc.id).all())
+        report = {
+            'doc_name': doc.name,
+            'total_work': work_sum,
+            'old_debt': doc.initial_debt,
+            'total_paid': paid_sum,
+            'balance': (work_sum + doc.initial_debt) - paid_sum
+        }
+        stats = {}
+
+    return render_template_string(HTML_TEMPLATE, doctors=doctors, cases=cases, stats=stats, report=report)
+
+@app.route('/process_action', methods=['POST'])
+def process_action():
+    if session.get('role') != 'admin': return redirect('/')
+    
+    doc_id = request.form.get('doctor_id')
+    act_type = request.form.get('action_type')
+    
+    if act_type == 'case':
+        cnt = int(request.form.get('count') or 1)
+        prc = int(request.form.get('price') or 0)
+        db.session.add(DentalCase(doctor_id=doc_id, patient_name=request.form.get('patient'), 
+                                  work_type=request.form.get('work'), tooth_count=cnt, 
+                                  unit_price=prc, total_price=cnt*prc))
+    elif act_type == 'payment':
+        db.session.add(Payment(doctor_id=doc_id, amount=int(request.form.get('amount') or 0)))
+    elif act_type == 'debt':
+        doc = Doctor.query.get(doc_id)
+        if doc:
+            doc.initial_debt = int(request.form.get('amount') or 0)
+        
+    db.session.commit()
+    return redirect('/')
+
+@app.route('/login', methods=['POST'])
+def login():
+    u, p = request.form.get('username').strip().lower(), request.form.get('password').strip()
+    if u == "admin" and p == "admin123":
+        session.update({'user_id': 999, 'user_name': "Admin", 'role': 'admin'})
+        session.permanent = True
+    else:
+        d = Doctor.query.filter_by(name=u, password=p).first()
+        if d: 
+            session.update({'user_id': d.id, 'user_name': d.name, 'role': 'doctor'})
+            session.permanent = True
+    return redirect('/')
+
+@app.route('/logout')
+def logout():
+    session.clear(); return redirect('/')
+
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=8080)
